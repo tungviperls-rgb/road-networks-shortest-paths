@@ -1,33 +1,68 @@
-"""32 Road Networks: Fastest Python Shortest Paths (v2).
+"""32 Road Networks: Fastest Python Shortest Paths (v3).
 
-Multi-source Dijkstra from all hubs of each map.  Small edge weights use
-Dial's algorithm with a circular bucket array (size max_w + 1) plus a
-bytearray of non-empty buckets so empty distance levels are skipped with a
-C-speed find() instead of a Python scan; large weights use a binary heap of
-packed ints ((dist << shift) | node) to avoid tuple comparisons.  Adjacency
-edges are packed ints ((v << wbits) | w).  The whole input is parsed in one
-C-driven pass: list(map(int, data.split())), then strided slices split the
-edge columns without per-token Python work.
+Multi-source Dijkstra from all hubs of each map (stdlib only).  Vs v2:
+large inputs parse via CPython's C JSON scanner (_json, imported lazily
+so small inputs pay neither its import nor json's ~9 ms) with CRLF
+normalisation and split-parse fallback; edges pack as (v<<8)|w or
+(v<<16)|w single-digit ints instead of v2's <<20; packed-int heap on
+sparse maps, power-of-two Dial buckets on dense small-weight maps
+(measured crossover at average degree ~4); dict adjacency plus
+in-search counting when n > 2m.  Kept lean: this file is recompiled on
+every run, so its size is part of the measured CPU time.
 """
 
 import os
 import sys
-from heapq import heapify, heappop, heappush
 
 INF = 10 ** 15
-# Dial's bucket array costs max_w + 1 lists per map; up to this weight the
-# O(1) bucket push/pop beats heap sifting on dense maps.
-DIAL_MAX_W = 256
+DIAL_MIN_DEGREE = 4
+DIAL_MAX_W = 255
 
 
-def _dial(adj, dist, hubs, max_w, wbits, wmask):
-    """Dial's algorithm: circular buckets, distances in [cur, cur+max_w].
+class _ScanCtx:
+    """Attribute bag the C JSON scanner reads its options from."""
 
-    No pending-entry counter: after each distance level the next non-empty
-    bucket is found with a C-speed bytearray find(), and the search failing
-    is the termination condition.
+    __slots__ = ("object_hook", "object_pairs_hook", "parse_int",
+                 "parse_float", "parse_constant", "strict", "memo")
+
+    def __init__(self):
+        self.object_hook = None
+        self.object_pairs_hook = None
+        self.parse_int = int
+        self.parse_float = float
+        self.parse_constant = float
+        self.strict = True
+        self.memo = {}
+
+
+_WS_TO_COMMA = bytes.maketrans(b" \n\t", b",,,")
+
+
+def _parse(data):
+    """Parse all whitespace-separated ints in *data* into a list."""
+    if len(data) > 4096:
+        try:
+            from _json import make_scanner
+            if b"\r" in data:
+                data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+            text = b"[" + data.translate(_WS_TO_COMMA).strip(b",") + b"]"
+            return make_scanner(_ScanCtx())(text.decode("ascii"), 0)[0]
+        except (ValueError, StopIteration, ImportError):
+            pass  # irregular spacing / no _json: split parse below
+    return list(map(int, data.split()))
+
+
+def _dial8(adj, dist, hubs, max_w):
+    """Dial's algorithm for max_w <= 255; adjacency codes are (v<<8)|w.
+
+    Circular buckets, count a power of two above max_w so the bucket for
+    a distance is ``dist & mask``.  A bytearray of non-empty buckets lets
+    empty distance levels be skipped with a C-speed find().
     """
-    size = max_w + 1
+    size = 1
+    while size <= max_w:
+        size <<= 1
+    mask = size - 1
     buckets = [[] for _ in range(size)]
     nonempty = bytearray(size)
     buckets[0].extend(hubs)
@@ -41,14 +76,11 @@ def _dial(adj, dist, hubs, max_w, wbits, wmask):
             if dist[u] != cur:
                 continue
             for code in adj[u]:
-                v = code >> wbits
-                w = code & wmask
-                nd = cur + w
+                v = code >> 8
+                nd = cur + (code & 255)
                 if nd < dist[v]:
                     dist[v] = nd
-                    bi = idx + w
-                    if bi >= size:
-                        bi -= size
+                    bi = nd & mask
                     buckets[bi].append(v)
                     nonempty[bi] = 1
         nonempty[idx] = 0
@@ -65,7 +97,10 @@ def _dial(adj, dist, hubs, max_w, wbits, wmask):
 
 
 def _heap(adj, dist, hubs, n, wbits, wmask):
-    """Binary-heap Dijkstra with packed-int heap entries."""
+    """Binary-heap Dijkstra; adjacency codes are (v<<wbits)|w and heap
+    entries are packed ints (dist<<shift)|node."""
+    from heapq import heapify, heappop, heappush
+
     shift = 13 if n <= 8192 else (n - 1).bit_length()
     nmask = (1 << shift) - 1
     heap = hubs[:]
@@ -86,24 +121,44 @@ def _heap(adj, dist, hubs, n, wbits, wmask):
                 push(heap, (nd << shift) | v)
 
 
-_WS_TO_COMMA = bytes.maketrans(b" \n\t\r", b",,,,")
+def _heap_sparse(adj, dist, hubs, n, wbits, wmask):
+    """Heap Dijkstra over dict adjacency for very sparse maps.
+
+    Returns (reachable, total) counted as nodes are finalised, so no
+    O(n) pass over dist is needed when most nodes are unreachable.
+    """
+    from heapq import heapify, heappop, heappush
+
+    shift = 13 if n <= 8192 else (n - 1).bit_length()
+    nmask = (1 << shift) - 1
+    done = bytearray(n)
+    heap = hubs[:]
+    heapify(heap)
+    push = heappush
+    pop = heappop
+    get = adj.get
+    cnt = 0
+    total = 0
+    while heap:
+        code = pop(heap)
+        u = code & nmask
+        d = code >> shift
+        if done[u] or d != dist[u]:
+            continue
+        done[u] = 1
+        cnt += 1
+        total += d
+        for e in get(u, ()):
+            v = e >> wbits
+            nd = d + (e & wmask)
+            if nd < dist[v]:
+                dist[v] = nd
+                push(heap, (nd << shift) | v)
+    return cnt, total
 
 
 def solve_bytes(data):
-    if len(data) > 524288:
-        # Large input: the C JSON scanner parses ints ~2x faster than
-        # map(int, split) once whitespace becomes commas; the saving beats
-        # the json import cost only above ~512 KiB, hence the threshold.
-        # Irregular whitespace (double spaces, CRLF) makes invalid JSON
-        # and falls back to the split parse, so correctness never depends
-        # on the input's exact spacing.
-        try:
-            from json import loads
-            nums = loads(b"[" + data.translate(_WS_TO_COMMA).strip(b",") + b"]")
-        except ValueError:
-            nums = list(map(int, data.split()))
-    else:
-        nums = list(map(int, data.split()))
+    nums = _parse(data)
     if not nums:
         return ""
     t = nums[0]
@@ -121,27 +176,58 @@ def solve_bytes(data):
         hubs = nums[pos:pos + s]
         pos += s
         end = pos + 3 * m
-        us = nums[pos:end:3]
-        vs = nums[pos + 1:end:3]
-        ws = nums[pos + 2:end:3]
-        pos = end
-        max_w = max(ws) if ws else 0
-        wbits = 20 if max_w < 1048576 else max_w.bit_length()
-        wmask = (1 << wbits) - 1
-        adj = [[] for _ in range(n)]
-        for u, v, w in zip(us, vs, ws):
-            adj[u].append((v << wbits) | w)
         dist = [INF] * n
         uniq = []
         for h in hubs:
             if 0 <= h < n and dist[h]:
                 dist[h] = 0
                 uniq.append(h)
-        if uniq and m:
-            if max_w <= DIAL_MAX_W:
-                _dial(adj, dist, uniq, max_w, wbits, wmask)
-            else:
-                _heap(adj, dist, uniq, n, wbits, wmask)
+        if not uniq:
+            append_out("0 0")
+            pos = end
+            continue
+        if not m:
+            append_out(f"{len(uniq)} 0")
+            pos = end
+            continue
+        us = nums[pos:end:3]
+        vs = nums[pos + 1:end:3]
+        ws = nums[pos + 2:end:3]
+        pos = end
+        max_w = max(ws)
+        if max_w <= 255:
+            wbits = 8
+        elif max_w <= 65535:
+            wbits = 16
+        else:
+            wbits = max_w.bit_length()
+        wmask = (1 << wbits) - 1
+        if n > 2 * m:
+            # Very sparse: dict adjacency, count during the search.
+            adj = {}
+            for u, v, w in zip(us, vs, ws):
+                lst = adj.get(u)
+                if lst is None:
+                    adj[u] = [(v << wbits) | w]
+                else:
+                    lst.append((v << wbits) | w)
+            cnt, total = _heap_sparse(adj, dist, uniq, n, wbits, wmask)
+            append_out(f"{cnt} {total}")
+            continue
+        adj = [[] for _ in range(n)]
+        if wbits == 8:
+            for u, v, w in zip(us, vs, ws):
+                adj[u].append((v << 8) | w)
+        elif wbits == 16:
+            for u, v, w in zip(us, vs, ws):
+                adj[u].append((v << 16) | w)
+        else:
+            for u, v, w in zip(us, vs, ws):
+                adj[u].append((v << wbits) | w)
+        if max_w <= DIAL_MAX_W and m >= DIAL_MIN_DEGREE * n:
+            _dial8(adj, dist, uniq, max_w)
+        else:
+            _heap(adj, dist, uniq, n, wbits, wmask)
         unreachable = dist.count(INF)
         total = sum(dist) - INF * unreachable
         append_out(f"{n - unreachable} {total}")
