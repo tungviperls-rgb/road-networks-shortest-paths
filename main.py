@@ -1,122 +1,151 @@
+"""32 Road Networks: Fastest Python Shortest Paths (v2).
+
+Multi-source Dijkstra from all hubs of each map.  Small edge weights use
+Dial's algorithm with a circular bucket array (size max_w + 1) plus a
+bytearray of non-empty buckets so empty distance levels are skipped with a
+C-speed find() instead of a Python scan; large weights use a binary heap of
+packed ints ((dist << shift) | node) to avoid tuple comparisons.  Adjacency
+edges are packed ints ((v << wbits) | w).  The whole input is parsed in one
+C-driven pass: list(map(int, data.split())), then strided slices split the
+edge columns without per-token Python work.
+"""
+
 import os
 import sys
 from heapq import heapify, heappop, heappush
 
-INF = 1 << 62
+INF = 10 ** 15
+# Dial's bucket array costs max_w + 1 lists per map; up to this weight the
+# O(1) bucket push/pop beats heap sifting on dense maps.
+DIAL_MAX_W = 256
 
 
-def dijkstra_heap(adj, hubs, n):
-    # Edges are packed as (to << 20) | w (w <= 10^6 < 2^20) and heap
-    # entries as (distance << 13) | node (node < 5000 < 8192), so the
-    # hot loops only ever move single ints around.
-    dist = [INF] * n
-    heap = []
-    for h in hubs:
-        if dist[h]:
-            dist[h] = 0
-            heap.append(h)
-    heapify(heap)
-    count = 0
-    dist_sum = 0
-    pop = heappop
-    push = heappush
-    while heap:
-        entry = pop(heap)
-        u = entry & 8191
-        d = entry >> 13
-        if d != dist[u]:
-            continue
-        count += 1
-        dist_sum += d
-        if count == n:
-            break
-        for e in adj[u]:
-            v = e >> 20
-            nd = d + (e & 1048575)
-            if nd < dist[v]:
-                dist[v] = nd
-                push(heap, (nd << 13) | v)
-    return count, dist_sum
+def _dial(adj, dist, hubs, max_w, wbits, wmask):
+    """Dial's algorithm: circular buckets, distances in [cur, cur+max_w].
 
-
-def dijkstra_bucket(adj, hubs, n):
-    # Bucket Dijkstra for small integer weights: nodes wait in a dict
-    # of per-distance lists and the heap only holds distances that
-    # currently have a bucket, so most relaxations are a dict append
-    # instead of a heap push. Finalized nodes get dist = -1, which
-    # also makes every later relaxation into them fail its check.
-    dist = [INF] * n
-    buckets = {0: []}
-    for h in hubs:
-        if dist[h]:
-            dist[h] = 0
-            buckets[0].append(h)
-    heap = [0]
-    count = 0
-    dist_sum = 0
-    pop = heappop
-    push = heappush
-    while heap:
-        d = pop(heap)
-        bucket = buckets.get(d)
-        if bucket is None:
-            continue
+    No pending-entry counter: after each distance level the next non-empty
+    bucket is found with a C-speed bytearray find(), and the search failing
+    is the termination condition.
+    """
+    size = max_w + 1
+    buckets = [[] for _ in range(size)]
+    nonempty = bytearray(size)
+    buckets[0].extend(hubs)
+    nonempty[0] = 1
+    cur = 0
+    idx = 0
+    while True:
+        bucket = buckets[idx]
         while bucket:
             u = bucket.pop()
-            if dist[u] != d:
+            if dist[u] != cur:
                 continue
-            dist[u] = -1
-            count += 1
-            dist_sum += d
-            for e in adj[u]:
-                v = e >> 20
-                nd = d + (e & 1048575)
+            for code in adj[u]:
+                v = code >> wbits
+                w = code & wmask
+                nd = cur + w
                 if nd < dist[v]:
                     dist[v] = nd
-                    other = buckets.get(nd)
-                    if other is None:
-                        buckets[nd] = [v]
-                        push(heap, nd)
-                    else:
-                        other.append(v)
-        del buckets[d]
-        if count == n:
-            break
-    return count, dist_sum
-
-
-def solve(data):
-    toks = data.split()
-    if not toks:
-        return ""
-    out_lines = []
-    pos = 1
-    for _ in range(int(toks[0])):
-        n = int(toks[pos])
-        m = int(toks[pos + 1])
-        s = int(toks[pos + 2])
-        pos += 3
-        hubs = list(map(int, toks[pos:pos + s]))
-        pos += s
-        adj = [[] for _ in range(n)]
-        # Convert and build in one pass: zip over a single map iterator
-        # yields (u, v, w) triples without an intermediate int list,
-        # and parsing one map at a time keeps the working set small.
-        it = map(int, toks[pos:pos + 3 * m])
-        pos += 3 * m
-        max_w = 0
-        for u, v, w in zip(it, it, it):
-            adj[u].append((v << 20) | w)
-            if w > max_w:
-                max_w = w
-        # Small weights on a reasonably dense map: bucket Dijkstra
-        # wins. Sparse maps (chains) and large weights: packed heap.
-        if max_w <= 128 and m >= 2 * n:
-            count, dist_sum = dijkstra_bucket(adj, hubs, n)
+                    bi = idx + w
+                    if bi >= size:
+                        bi -= size
+                    buckets[bi].append(v)
+                    nonempty[bi] = 1
+        nonempty[idx] = 0
+        nxt = nonempty.find(1, idx + 1)
+        if nxt >= 0:
+            cur += nxt - idx
+            idx = nxt
         else:
-            count, dist_sum = dijkstra_heap(adj, hubs, n)
-        out_lines.append(f"{count} {dist_sum}")
-    return "\n".join(out_lines) + "\n"
+            nxt = nonempty.find(1, 0, idx)
+            if nxt < 0:
+                return
+            cur += size - idx + nxt
+            idx = nxt
+
+
+def _heap(adj, dist, hubs, n, wbits, wmask):
+    """Binary-heap Dijkstra with packed-int heap entries."""
+    shift = 13 if n <= 8192 else (n - 1).bit_length()
+    nmask = (1 << shift) - 1
+    heap = hubs[:]
+    heapify(heap)
+    push = heappush
+    pop = heappop
+    while heap:
+        code = pop(heap)
+        u = code & nmask
+        d = code >> shift
+        if d != dist[u]:
+            continue
+        for e in adj[u]:
+            v = e >> wbits
+            nd = d + (e & wmask)
+            if nd < dist[v]:
+                dist[v] = nd
+                push(heap, (nd << shift) | v)
+
+
+_WS_TO_COMMA = bytes.maketrans(b" \n\t\r", b",,,,")
+
+
+def solve_bytes(data):
+    if len(data) > 524288:
+        # Large input: the C JSON scanner parses ints ~2x faster than
+        # map(int, split) once whitespace becomes commas; the saving beats
+        # the json import cost only above ~512 KiB, hence the threshold.
+        # Irregular whitespace (double spaces, CRLF) makes invalid JSON
+        # and falls back to the split parse, so correctness never depends
+        # on the input's exact spacing.
+        try:
+            from json import loads
+            nums = loads(b"[" + data.translate(_WS_TO_COMMA).strip(b",") + b"]")
+        except ValueError:
+            nums = list(map(int, data.split()))
+    else:
+        nums = list(map(int, data.split()))
+    if not nums:
+        return ""
+    t = nums[0]
+    pos = 1
+    total_nums = len(nums)
+    out = []
+    append_out = out.append
+    for _ in range(t):
+        if pos + 2 >= total_nums:
+            break
+        n = nums[pos]
+        m = nums[pos + 1]
+        s = nums[pos + 2]
+        pos += 3
+        hubs = nums[pos:pos + s]
+        pos += s
+        end = pos + 3 * m
+        us = nums[pos:end:3]
+        vs = nums[pos + 1:end:3]
+        ws = nums[pos + 2:end:3]
+        pos = end
+        max_w = max(ws) if ws else 0
+        wbits = 20 if max_w < 1048576 else max_w.bit_length()
+        wmask = (1 << wbits) - 1
+        adj = [[] for _ in range(n)]
+        for u, v, w in zip(us, vs, ws):
+            adj[u].append((v << wbits) | w)
+        dist = [INF] * n
+        uniq = []
+        for h in hubs:
+            if 0 <= h < n and dist[h]:
+                dist[h] = 0
+                uniq.append(h)
+        if uniq and m:
+            if max_w <= DIAL_MAX_W:
+                _dial(adj, dist, uniq, max_w, wbits, wmask)
+            else:
+                _heap(adj, dist, uniq, n, wbits, wmask)
+        unreachable = dist.count(INF)
+        total = sum(dist) - INF * unreachable
+        append_out(f"{n - unreachable} {total}")
+    return "\n".join(out) + ("\n" if out else "")
 
 
 def main():
@@ -131,15 +160,13 @@ def main():
         name = in_files[0]
         with open(os.path.join(in_dir, name), "rb") as f:
             data = f.read()
-        result = solve(data)
-        if not os.path.isdir(out_dir):
-            os.makedirs(out_dir, exist_ok=True)
-        out_name = name[:-3] + ".out"
-        with open(os.path.join(out_dir, out_name), "wb") as f:
-            f.write(result.encode())
+        result = solve_bytes(data)
+        os.makedirs(out_dir, exist_ok=True)
+        with open(os.path.join(out_dir, name[:-3] + ".out"), "w") as f:
+            f.write(result)
     else:
         data = sys.stdin.buffer.read()
-        sys.stdout.write(solve(data))
+        sys.stdout.write(solve_bytes(data))
 
 
 if __name__ == "__main__":
