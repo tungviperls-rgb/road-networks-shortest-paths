@@ -1,38 +1,29 @@
-"""32 Road Networks: Fastest Python Shortest Paths (v3).
+"""32 Road Networks: Fastest Python Shortest Paths (v4).
 
-Multi-source Dijkstra from all hubs of each map (stdlib only).  Vs v2:
-large inputs parse via CPython's C JSON scanner (_json, imported lazily
-so small inputs pay neither its import nor json's ~9 ms) with CRLF
-normalisation and split-parse fallback; edges pack as (v<<8)|w or
-(v<<16)|w single-digit ints instead of v2's <<20; packed-int heap on
-sparse maps, power-of-two Dial buckets on dense small-weight maps
-(measured crossover at average degree ~4); dict adjacency plus
-in-search counting when n > 2m.  Kept lean: this file is recompiled on
-every run, so its size is part of the measured CPU time.
+Multi-source Dijkstra per map, stdlib only.  GC disabled (many int
+lists, no cycles); small weights use a distance-bucket dict or
+for-loop Dial buckets by sampled max weight; large inputs parse via
+the C JSON scanner with split fallback.  Lean: recompiled each run.
 """
 
+import gc
 import os
 import sys
 
+gc.disable()
+
 INF = 10 ** 15
-DIAL_MIN_DEGREE = 4
-DIAL_MAX_W = 255
 
 
 class _ScanCtx:
     """Attribute bag the C JSON scanner reads its options from."""
 
-    __slots__ = ("object_hook", "object_pairs_hook", "parse_int",
-                 "parse_float", "parse_constant", "strict", "memo")
-
-    def __init__(self):
-        self.object_hook = None
-        self.object_pairs_hook = None
-        self.parse_int = int
-        self.parse_float = float
-        self.parse_constant = float
-        self.strict = True
-        self.memo = {}
+    object_hook = object_pairs_hook = None
+    parse_int = int
+    parse_float = float
+    parse_constant = float
+    strict = True
+    memo = {}
 
 
 _WS_TO_COMMA = bytes.maketrans(b" \n\t", b",,,")
@@ -52,27 +43,20 @@ def _parse(data):
     return list(map(int, data.split()))
 
 
-def _dial8(adj, dist, hubs, max_w):
-    """Dial's algorithm for max_w <= 255; adjacency codes are (v<<8)|w.
-
-    Circular buckets, count a power of two above max_w so the bucket for
-    a distance is ``dist & mask``.  A bytearray of non-empty buckets lets
-    empty distance levels be skipped with a C-speed find().
-    """
-    size = 1
-    while size <= max_w:
-        size <<= 1
-    mask = size - 1
-    buckets = [[] for _ in range(size)]
-    nonempty = bytearray(size)
+def _dial(adj, dist, hubs):
+    """Dial, weights <= 255, codes (v<<8)|w: 256 circular buckets
+    iterated by for-loop (zero-weight appends land in the current
+    bucket), empty levels skipped via bytearray.find."""
+    buckets = [[] for _ in range(256)]
+    nonempty = bytearray(256)
+    find = nonempty.find
     buckets[0].extend(hubs)
     nonempty[0] = 1
     cur = 0
     idx = 0
     while True:
         bucket = buckets[idx]
-        while bucket:
-            u = bucket.pop()
+        for u in bucket:
             if dist[u] != cur:
                 continue
             for code in adj[u]:
@@ -80,27 +64,60 @@ def _dial8(adj, dist, hubs, max_w):
                 nd = cur + (code & 255)
                 if nd < dist[v]:
                     dist[v] = nd
-                    bi = nd & mask
+                    bi = nd & 255
                     buckets[bi].append(v)
                     nonempty[bi] = 1
+        buckets[idx] = []
         nonempty[idx] = 0
-        nxt = nonempty.find(1, idx + 1)
+        nxt = find(1, idx + 1)
         if nxt >= 0:
             cur += nxt - idx
             idx = nxt
         else:
-            nxt = nonempty.find(1, 0, idx)
+            nxt = find(1, 0, idx)
             if nxt < 0:
                 return
-            cur += size - idx + nxt
+            cur += 256 - idx + nxt
             idx = nxt
 
 
-def _heap(adj, dist, hubs, n, wbits, wmask):
-    """Binary-heap Dijkstra; adjacency codes are (v<<wbits)|w and heap
-    entries are packed ints (dist<<shift)|node."""
+def _bucket(adj, dist, hubs, wbits, wmask):
+    """Bucket-dict Dijkstra: heap over distinct distances only,
+    nodes iterated in bulk; wins when distances collide a lot.
+    Current bucket stays in the dict, so zero-weight relaxations
+    append to the list being iterated."""
+    from heapq import heappop, heappush
+
+    buckets = {0: hubs[:]}
+    bheap = [0]
+    get = buckets.get
+    push = heappush
+    pop = heappop
+    while bheap:
+        d = pop(bheap)
+        bucket = buckets[d]
+        for u in bucket:
+            if d != dist[u]:
+                continue
+            for e in adj[u]:
+                v = e >> wbits
+                nd = d + (e & wmask)
+                if nd < dist[v]:
+                    dist[v] = nd
+                    b = get(nd)
+                    if b is None:
+                        buckets[nd] = [v]
+                        push(bheap, nd)
+                    else:
+                        b.append(v)
+        del buckets[d]
+
+
+def _heap(adj, dist, hubs, wbits, wmask):
+    """Packed-int binary-heap Dijkstra for large weights."""
     from heapq import heapify, heappop, heappush
 
+    n = len(dist)
     shift = 13 if n <= 8192 else (n - 1).bit_length()
     nmask = (1 << shift) - 1
     heap = hubs[:]
@@ -121,39 +138,41 @@ def _heap(adj, dist, hubs, n, wbits, wmask):
                 push(heap, (nd << shift) | v)
 
 
-def _heap_sparse(adj, dist, hubs, n, wbits, wmask):
-    """Heap Dijkstra over dict adjacency for very sparse maps.
+def _sparse(adj, dist, hubs, wbits, wmask):
+    """Bucket Dijkstra over dict adjacency (very sparse maps);
+    counts reachable/total during the search, no O(n) pass."""
+    from heapq import heappop, heappush
 
-    Returns (reachable, total) counted as nodes are finalised, so no
-    O(n) pass over dist is needed when most nodes are unreachable.
-    """
-    from heapq import heapify, heappop, heappush
-
-    shift = 13 if n <= 8192 else (n - 1).bit_length()
-    nmask = (1 << shift) - 1
-    done = bytearray(n)
-    heap = hubs[:]
-    heapify(heap)
+    buckets = {0: hubs[:]}
+    bheap = [0]
+    get = buckets.get
+    aget = adj.get
     push = heappush
     pop = heappop
-    get = adj.get
+    done = bytearray(len(dist))
     cnt = 0
     total = 0
-    while heap:
-        code = pop(heap)
-        u = code & nmask
-        d = code >> shift
-        if done[u] or d != dist[u]:
-            continue
-        done[u] = 1
-        cnt += 1
-        total += d
-        for e in get(u, ()):
-            v = e >> wbits
-            nd = d + (e & wmask)
-            if nd < dist[v]:
-                dist[v] = nd
-                push(heap, (nd << shift) | v)
+    while bheap:
+        d = pop(bheap)
+        bucket = buckets[d]
+        for u in bucket:
+            if done[u] or d != dist[u]:
+                continue
+            done[u] = 1
+            cnt += 1
+            total += d
+            for e in aget(u, ()):
+                v = e >> wbits
+                nd = d + (e & wmask)
+                if nd < dist[v]:
+                    dist[v] = nd
+                    b = get(nd)
+                    if b is None:
+                        buckets[nd] = [v]
+                        push(bheap, nd)
+                    else:
+                        b.append(v)
+        del buckets[d]
     return cnt, total
 
 
@@ -194,13 +213,16 @@ def solve_bytes(data):
         vs = nums[pos + 1:end:3]
         ws = nums[pos + 2:end:3]
         pos = end
-        max_w = max(ws)
-        if max_w <= 255:
+        try:
+            bytes(ws)  # C-speed proof that every weight fits in 8 bits
+            small = True
+        except ValueError:
+            small = False
+        if small:
             wbits = 8
-        elif max_w <= 65535:
-            wbits = 16
         else:
-            wbits = max_w.bit_length()
+            max_w = max(ws)
+            wbits = 16 if max_w <= 65535 else max_w.bit_length()
         wmask = (1 << wbits) - 1
         if n > 2 * m:
             # Very sparse: dict adjacency, count during the search.
@@ -211,7 +233,7 @@ def solve_bytes(data):
                     adj[u] = [(v << wbits) | w]
                 else:
                     lst.append((v << wbits) | w)
-            cnt, total = _heap_sparse(adj, dist, uniq, n, wbits, wmask)
+            cnt, total = _sparse(adj, dist, uniq, wbits, wmask)
             append_out(f"{cnt} {total}")
             continue
         adj = [[] for _ in range(n)]
@@ -224,10 +246,16 @@ def solve_bytes(data):
         else:
             for u, v, w in zip(us, vs, ws):
                 adj[u].append((v << wbits) | w)
-        if max_w <= DIAL_MAX_W and m >= DIAL_MIN_DEGREE * n:
-            _dial8(adj, dist, uniq, max_w)
+        if small:
+            # Sampled max weight (<=256 probes) picks the search:
+            # bucket-dict when distances collide a lot, else Dial.
+            step = m // 256 or 1
+            if max(ws[::step]) <= 96 or m >= 6 * n:
+                _bucket(adj, dist, uniq, 8, 255)
+            else:
+                _dial(adj, dist, uniq)
         else:
-            _heap(adj, dist, uniq, n, wbits, wmask)
+            _heap(adj, dist, uniq, wbits, wmask)
         unreachable = dist.count(INF)
         total = sum(dist) - INF * unreachable
         append_out(f"{n - unreachable} {total}")
@@ -244,12 +272,16 @@ def main():
     in_files = sorted(name for name in names if name.endswith(".in"))
     if in_files:
         name = in_files[0]
-        with open(os.path.join(in_dir, name), "rb") as f:
+        with open(f"{in_dir}/{name}", "rb") as f:
             data = f.read()
         result = solve_bytes(data)
-        os.makedirs(out_dir, exist_ok=True)
-        with open(os.path.join(out_dir, name[:-3] + ".out"), "w") as f:
-            f.write(result)
+        try:
+            with open(f"{out_dir}/{name[:-3]}.out", "w") as f:
+                f.write(result)
+        except FileNotFoundError:
+            os.makedirs(out_dir, exist_ok=True)
+            with open(f"{out_dir}/{name[:-3]}.out", "w") as f:
+                f.write(result)
     else:
         data = sys.stdin.buffer.read()
         sys.stdout.write(solve_bytes(data))
